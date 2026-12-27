@@ -54,30 +54,31 @@ fn check_for_arrays(d DuckDB) bool {
 fn rewrite_query_cast_arrays(q string, columns map[string]string) string {
 	// Wrap array and uuid columns in CAST(col AS VARCHAR) with aliases to preserve column names
 	mut modified_q := q
-	
+
 	// Find SELECT clause
 	select_idx := modified_q.to_lower().index('select') or { return q }
 	from_idx := modified_q.to_lower().index('from') or { return q }
-	
+
 	select_part := modified_q[select_idx + 6..from_idx].trim_space()
 	from_part := modified_q[from_idx..]
-	
+
 	// Parse column list
 	col_list := select_part.split(',')
 	mut new_col_list := []string{}
-	
+
 	for col_expr in col_list {
 		col_name := col_expr.trim_space()
-		
+
 		// Check if this column needs casting
 		mut needs_cast := false
 		for name, col_type in columns {
-			if col_expr.contains(name) && (col_type == 'array' || col_type == 'list' || col_type == 'uuid') {
+			if col_expr.contains(name)
+				&& (col_type == 'array' || col_type == 'list' || col_type == 'uuid') {
 				needs_cast = true
 				break
 			}
 		}
-		
+
 		if needs_cast {
 			// Use alias to preserve original column name
 			new_col_list << 'CAST(${col_name} AS VARCHAR) AS ${col_name}'
@@ -85,7 +86,7 @@ fn rewrite_query_cast_arrays(q string, columns map[string]string) string {
 			new_col_list << col_name
 		}
 	}
-	
+
 	modified_q = 'SELECT ' + new_col_list.join(', ') + ' ' + from_part
 	return modified_q
 }
@@ -217,13 +218,70 @@ pub fn (d DuckDB) get_first_row() map[string]string {
 	return arr[0]
 }
 
+// default_storage_version is what vduckdb asks DuckDB 2.x to write into new database
+// files: the format DuckDB 1.x writes by default, so 1.x can still open them.
+pub const default_storage_version = 'v0.10.2'
+
+@[params]
+pub struct OpenOptions {
+pub:
+	// storage_version is the oldest DuckDB release that must be able to read database
+	// files this connection creates, such as 'v1.4.0'. Use 'latest' for the newest
+	// format. Empty means vduckdb's default: on DuckDB 2.x it is default_storage_version,
+	// on 1.x it is DuckDB's own default.
+	storage_version string
+}
+
+// library_major returns the major version of the loaded libduckdb, such as 2 for v2.0.1.
+pub fn library_major() int {
+	return duckdb_library_version().trim_left('v').all_before('.').int()
+}
+
 // open opens and connects to a DuckDB database file.
 // Use ':memory:' as filename for an in-memory database.
 // Returns an error if the file is not found or cannot be accessed.
+// On DuckDB 2.x, new database files stay readable by DuckDB 1.x (see open_with).
 pub fn (mut d DuckDB) open(filename string) !State {
-	mut res := duckdb_open(filename.str, d.db)
-	if res == State.duckdberror {
-		return error('Could not open "${filename}". Is it locked?')
+	return d.open_with(filename)
+}
+
+// open_with opens and connects to a DuckDB database file, like open, with options.
+pub fn (mut d DuckDB) open_with(filename string, o OpenOptions) !State {
+	storage := if o.storage_version != '' {
+		o.storage_version
+	} else if library_major() >= 2 {
+		default_storage_version
+	} else {
+		''
+	}
+	mut res := State.duckdbsuccess
+	if storage == '' {
+		res = duckdb_open(filename.str, d.db)
+		if res == State.duckdberror {
+			return error('Could not open "${filename}". Is it locked?')
+		}
+	} else {
+		mut config := unsafe { nil }
+		if duckdb_create_config(&config) == State.duckdberror {
+			return error('Could not create a DuckDB configuration')
+		}
+		defer {
+			duckdb_destroy_config(&config)
+		}
+		if duckdb_set_config(config, c'storage_compatibility_version', storage.str) == State.duckdberror {
+			return error('Invalid storage_version "${storage}"')
+		}
+		mut err_ptr := &char(unsafe { nil })
+		res = duckdb_open_ext(filename.str, d.db, config, &err_ptr)
+		if res == State.duckdberror {
+			mut detail := ''
+			if err_ptr != unsafe { nil } {
+				detail = unsafe { err_ptr.vstring() }.clone()
+				duckdb_free(err_ptr)
+			}
+			return error('Could not open "${filename}". Is it locked?' +
+				if detail != '' { ' (${detail})' } else { '' })
+		}
 	}
 	res = duckdb_connect(d.db.db, d.conn)
 	if res == State.duckdberror {
@@ -237,10 +295,8 @@ pub fn (mut d DuckDB) open(filename string) !State {
 // Automatically detects and handles array/uuid types by casting to VARCHAR.
 // Returns State.duckdbsuccess on success or an error on failure.
 pub fn (mut d DuckDB) query(q string) !State {
-	/* if d.last_query.len > 0 {
-		duckdb_destroy_result(d.result)
-		d.result = &Result{}
-	} */
+	// The previous result is replaced: free it first (it used to leak)
+	d.free_result()
 	start_time := time.now()
 	// First, execute with array types to check what we have
 	mut res := duckdb_query(d.conn.conn, q.str, d.result)
@@ -253,12 +309,13 @@ pub fn (mut d DuckDB) query(q string) !State {
 		d.num_columns = int(duckdb_column_count(d.result))
 		d.columns = build_columns_map(d)
 		d.has_arrays = check_for_arrays(d)
-		
-		// If there are arrays, re-execute query with CAST to VARCHAR
-		if d.has_arrays {
-			duckdb_destroy_result(d.result)
-			d.result = &Result{}
-			
+
+		// If there are arrays, re-execute query with CAST to VARCHAR. Only a single SELECT
+		// is re-run: re-running anything else would repeat its side effects (for example
+		// INSERT ... RETURNING a uuid would insert twice).
+		if d.has_arrays && d.is_single_select(q) {
+			d.free_result()
+
 			modified_q := rewrite_query_cast_arrays(q, d.columns)
 			res = duckdb_query(d.conn.conn, modified_q.str, d.result)
 			if res == State.duckdberror {
@@ -267,14 +324,57 @@ pub fn (mut d DuckDB) query(q string) !State {
 			}
 			d.num_rows = int(duckdb_row_count(d.result))
 			d.columns = build_columns_map(d)
-			}
-			
-			d.last_query = q
-			d.time_ms = (end_time - start_time).str()
-			return res
+		}
+
+		d.last_query = q
+		d.time_ms = (end_time - start_time).str()
+		return res
 	}
 	duckdb_destroy_result(d.result)
 	return State.duckdberror
+}
+
+// free_result destroys the current DuckDB result, if any, and leaves an empty one.
+fn (mut d DuckDB) free_result() {
+	if d.result == unsafe { nil } {
+		d.result = &Result{}
+		return
+	}
+	if d.result.internal_data != unsafe { nil } {
+		duckdb_destroy_result(d.result)
+	}
+	unsafe {
+		*d.result = Result{}
+	}
+}
+
+// is_single_select reports whether q is exactly one statement and the current result is a SELECT.
+fn (d DuckDB) is_single_select(q string) bool {
+	if duckdb_result_statement_type(*d.result) != 1 {
+		return false
+	}
+	mut extracted := unsafe { nil }
+	count := duckdb_extract_statements(d.conn.conn, q.str, &extracted)
+	duckdb_destroy_extracted(&extracted)
+	return count == 1
+}
+
+// is_null reports whether the value at column `col`, row `row` of the last result is SQL NULL.
+// Text getters render NULL as 'NULL'; use this to tell it apart from the text 'NULL'.
+pub fn (d DuckDB) is_null(col int, row int) bool {
+	return duckdb_value_is_null(d.result, u64(col), u64(row))
+}
+
+// interrupt asks the query running on this connection to stop; it then fails with an
+// INTERRUPT error. Safe to call from another thread.
+pub fn (d DuckDB) interrupt() {
+	duckdb_interrupt(d.conn.conn)
+}
+
+// progress returns the running query's progress. percentage is -1 while DuckDB can't estimate it.
+// Safe to call from another thread.
+pub fn (d DuckDB) progress() QueryProgress {
+	return duckdb_query_progress(d.conn.conn)
 }
 
 // dim returns the dimensions of the query result as (rows, columns).
@@ -305,8 +405,8 @@ pub fn (d DuckDB) print_table(o OutputConfig) string {
 }
 
 // close closes the database connection and cleans up resources.
+// The last result stays readable after close, as before.
 pub fn (mut d DuckDB) close() {
-	// duckdb_destroy_result(d.result)
 	duckdb_disconnect(d.conn)
 	duckdb_close(d.db)
 }

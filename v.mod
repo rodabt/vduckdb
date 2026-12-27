@@ -4,6 +4,6 @@ Module {
 	author: 'Rodrigo Abt <rodrigo.abt@gmail.com>'
     license: 'MIT'
     repo_url: 'https://github.com/rodabt/vduckdb'
-    version: '0.7.1'
+    version: '0.8.0'
     dependencies: []
 }

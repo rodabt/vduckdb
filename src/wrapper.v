@@ -18,7 +18,7 @@ pub mut:
 }
 
 enum Type {
-	duckdb_type_invalid = 0
+	duckdb_type_invalid         = 0
 	duckdb_type_boolean
 	duckdb_type_tinyint
 	duckdb_type_smallint
@@ -50,33 +50,47 @@ enum Type {
 	duckdb_type_bit
 	duckdb_type_time_tz
 	duckdb_type_timestamp_tz
-	duckdb_type_uhugeint = 32
-	duckdb_type_array = 33
-	duckdb_type_any = 34
-	duckdb_type_bignum = 35
-	duckdb_type_sqlnull = 36
-	duckdb_type_string_literal = 37
+	duckdb_type_uhugeint        = 32
+	duckdb_type_array           = 33
+	duckdb_type_any             = 34
+	duckdb_type_bignum          = 35
+	duckdb_type_sqlnull         = 36
+	duckdb_type_string_literal  = 37
 	duckdb_type_integer_literal = 38
-	duckdb_type_time_ns = 39
+	duckdb_type_time_ns         = 39
+	duckdb_type_geometry        = 40
+	duckdb_type_variant         = 41
+	duckdb_type_timestamp_tz_ns = 42
 }
 
+// Column mirrors C's duckdb_column. Its fields belong to DuckDB: never read or write them.
 struct Column {
 pub:
-	deprecated_data     ?voidptr
-	deprecated_nullmask ?bool
-	deprecated_type     ?Type
-	deprecated_name     ?&char
+	deprecated_data     voidptr
+	deprecated_nullmask voidptr
+	deprecated_type     Type
+	deprecated_name     voidptr
 	internal_data       voidptr
 }
 
+// Result mirrors C's duckdb_result (48 bytes), so it can be passed to DuckDB by value.
+// Its fields belong to DuckDB: never read or write them.
 struct Result {
 pub:
-	deprecated_column_count  ?int
-	deprecated_row_count     ?int
-	deprecated_rows_changed  ?int
-	deprecated_columns       ?&Column
-	deprecated_error_message ?&char
+	deprecated_column_count  u64
+	deprecated_row_count     u64
+	deprecated_rows_changed  u64
+	deprecated_columns       voidptr
+	deprecated_error_message voidptr
 	internal_data            voidptr
+}
+
+// QueryProgress mirrors C's duckdb_query_progress_type.
+pub struct QueryProgress {
+pub:
+	percentage            f64 // -1 while DuckDB can't estimate it
+	rows_processed        u64
+	total_rows_to_process u64
 }
 
 pub enum State {
@@ -122,7 +136,7 @@ pub:
 
 type FNOpen = fn (&char, &Database) State
 
-type FNOpenExt = fn (&char, &Database, Config, char) State
+type FNOpenExt = fn (&char, &Database, voidptr, &&char) State
 
 type FNConnect = fn (&Database, &Connection) State
 
@@ -178,60 +192,74 @@ type FNVoidPtr = fn (voidptr)
 
 type FNVersion = fn () &char
 
+type FNCreateConfig = fn (&voidptr) State
 
+type FNSetConfig = fn (voidptr, &char, &char) State
+
+type FNDestroyConfig = fn (&voidptr)
+
+type FNExtractStatements = fn (voidptr, &char, &voidptr) u64
+
+type FNDestroyExtracted = fn (&voidptr)
+
+type FNStatementType = fn (Result) int
+
+type FNValueIsNull = fn (&Result, u64, u64) bool
+
+type FNConnInterrupt = fn (voidptr)
+
+type FNQueryProgress = fn (voidptr) QueryProgress
 
 const handle = dl.open_opt(library_file_path, dl.rtld_lazy) or { panic(err) }
-const duckdb_open = FNOpen(dl.sym_opt(handle, 'duckdb_open') or { panic(err) })
-const duckdb_open_ext = FNOpenExt(dl.sym_opt(handle, 'duckdb_open_ext') or { panic(err) })
-const duckdb_connect = FNConnect(dl.sym_opt(handle, 'duckdb_connect') or { panic(err) })
-const duckdb_disconnect = FNDisconnect(dl.sym_opt(handle, 'duckdb_disconnect') or { panic(err) })
-const duckdb_close = FNClose(dl.sym_opt(handle, 'duckdb_close') or { panic(err) })
-const duckdb_query = FNQuery(dl.sym_opt(handle, 'duckdb_query') or { panic(err) })
-const duckdb_row_count = FNCount(dl.sym_opt(handle, 'duckdb_row_count') or { panic(err) })
-const duckdb_column_count = FNCount(dl.sym_opt(handle, 'duckdb_column_count') or { panic(err) })
-const duckdb_column_chars = FNColName(dl.sym_opt(handle, 'duckdb_column_name') or { panic(err) })
-const duckdb_column_type = FNColType(dl.sym_opt(handle, 'duckdb_column_type') or { panic(err) })
-const duckdb_destroy_result = FNDestroyRes(dl.sym_opt(handle, 'duckdb_destroy_result') or {
-	panic(err)
-})
+
+// load_symbol returns a libduckdb function, and stops the program if it is missing.
+// The handle is copied to a local first: V 0.5.2 can otherwise pass the address of the
+// global to dlsym instead of the handle itself.
+fn load_symbol(lib voidptr, name string) voidptr {
+	local_handle := lib
+	return dl.sym_opt(local_handle, name) or { panic(err) }
+}
+
+const duckdb_open = FNOpen(load_symbol(handle, 'duckdb_open'))
+const duckdb_open_ext = FNOpenExt(load_symbol(handle, 'duckdb_open_ext'))
+const duckdb_connect = FNConnect(load_symbol(handle, 'duckdb_connect'))
+const duckdb_disconnect = FNDisconnect(load_symbol(handle, 'duckdb_disconnect'))
+const duckdb_close = FNClose(load_symbol(handle, 'duckdb_close'))
+const duckdb_query = FNQuery(load_symbol(handle, 'duckdb_query'))
+const duckdb_row_count = FNCount(load_symbol(handle, 'duckdb_row_count'))
+const duckdb_column_count = FNCount(load_symbol(handle, 'duckdb_column_count'))
+const duckdb_column_chars = FNColName(load_symbol(handle, 'duckdb_column_name'))
+const duckdb_column_type = FNColType(load_symbol(handle, 'duckdb_column_type'))
+const duckdb_destroy_result = FNDestroyRes(load_symbol(handle, 'duckdb_destroy_result'))
 // Returning values
-const duckdb_value_boolean = FNValueBoolean(dl.sym_opt(handle, 'duckdb_value_boolean') or {
-	panic(err)
-})
-const duckdb_value_int8 = FNValueInt8(dl.sym_opt(handle, 'duckdb_value_int8') or { panic(err) })
-const duckdb_value_int16 = FNValueInt16(dl.sym_opt(handle, 'duckdb_value_int16') or { panic(err) })
-const duckdb_value_int32 = FNValueInt32(dl.sym_opt(handle, 'duckdb_value_int32') or { panic(err) })
-const duckdb_value_int64 = FNValueInt64(dl.sym_opt(handle, 'duckdb_value_int64') or { panic(err) })
-const duckdb_value_float = FNValueFloat(dl.sym_opt(handle, 'duckdb_value_float') or { panic(err) })
-const duckdb_value_double = FNValueDouble(dl.sym_opt(handle, 'duckdb_value_double') or {
-	panic(err)
-})
-const duckdb_value_varchar = FNValueVarchar(dl.sym_opt(handle, 'duckdb_value_varchar') or {
-	panic(err)
-})
-const duckdb_value_str = FNValueString(dl.sym_opt(handle, 'duckdb_value_string') or { panic(err) })
-const duckdb_value_hugeint = FNValueHugeInt(dl.sym_opt(handle, 'duckdb_value_hugeint') or {
-	panic(err)
-})
-const duckdb_hugeint_to_double = FNValueHugeIntToDouble(dl.sym_opt(handle, 'duckdb_hugeint_to_double') or {
-	panic(err)
-})
-const duckdb_value_decimal = FNValueDecimal(dl.sym_opt(handle, 'duckdb_value_decimal') or {
-	panic(err)
-})
-const duckdb_value_dt = FNValueDate(dl.sym_opt(handle, 'duckdb_value_date') or { panic(err) })
-const duckdb_value_time = FNValueTime(dl.sym_opt(handle, 'duckdb_value_time') or { panic(err) })
-const duckdb_value_timestamp = FNValueTimestamp(dl.sym_opt(handle, 'duckdb_value_timestamp') or {
-	panic(err)
-})
-const duckdb_value_interval = FNValueInterval(dl.sym_opt(handle, 'duckdb_value_interval') or {
-	panic(err)
-})
-const duckdb_result_error = FNResultError(dl.sym_opt(handle, 'duckdb_result_error') or {
-	panic(err)
-})
-const duckdb_free = FNVoidPtr(dl.sym_opt(handle, 'duckdb_free') or { panic(err) })
-const duckdb_lib_version = FNVersion(dl.sym_opt(handle, 'duckdb_library_version') or { panic(err) })
+const duckdb_value_boolean = FNValueBoolean(load_symbol(handle, 'duckdb_value_boolean'))
+const duckdb_value_int8 = FNValueInt8(load_symbol(handle, 'duckdb_value_int8'))
+const duckdb_value_int16 = FNValueInt16(load_symbol(handle, 'duckdb_value_int16'))
+const duckdb_value_int32 = FNValueInt32(load_symbol(handle, 'duckdb_value_int32'))
+const duckdb_value_int64 = FNValueInt64(load_symbol(handle, 'duckdb_value_int64'))
+const duckdb_value_float = FNValueFloat(load_symbol(handle, 'duckdb_value_float'))
+const duckdb_value_double = FNValueDouble(load_symbol(handle, 'duckdb_value_double'))
+const duckdb_value_varchar = FNValueVarchar(load_symbol(handle, 'duckdb_value_varchar'))
+const duckdb_value_str = FNValueString(load_symbol(handle, 'duckdb_value_string'))
+const duckdb_value_hugeint = FNValueHugeInt(load_symbol(handle, 'duckdb_value_hugeint'))
+const duckdb_hugeint_to_double = FNValueHugeIntToDouble(load_symbol(handle, 'duckdb_hugeint_to_double'))
+const duckdb_value_decimal = FNValueDecimal(load_symbol(handle, 'duckdb_value_decimal'))
+const duckdb_value_dt = FNValueDate(load_symbol(handle, 'duckdb_value_date'))
+const duckdb_value_time = FNValueTime(load_symbol(handle, 'duckdb_value_time'))
+const duckdb_value_timestamp = FNValueTimestamp(load_symbol(handle, 'duckdb_value_timestamp'))
+const duckdb_value_interval = FNValueInterval(load_symbol(handle, 'duckdb_value_interval'))
+const duckdb_result_error = FNResultError(load_symbol(handle, 'duckdb_result_error'))
+const duckdb_free = FNVoidPtr(load_symbol(handle, 'duckdb_free'))
+const duckdb_lib_version = FNVersion(load_symbol(handle, 'duckdb_library_version'))
+const duckdb_create_config = FNCreateConfig(load_symbol(handle, 'duckdb_create_config'))
+const duckdb_set_config = FNSetConfig(load_symbol(handle, 'duckdb_set_config'))
+const duckdb_destroy_config = FNDestroyConfig(load_symbol(handle, 'duckdb_destroy_config'))
+const duckdb_extract_statements = FNExtractStatements(load_symbol(handle, 'duckdb_extract_statements'))
+const duckdb_destroy_extracted = FNDestroyExtracted(load_symbol(handle, 'duckdb_destroy_extracted'))
+const duckdb_result_statement_type = FNStatementType(load_symbol(handle, 'duckdb_result_statement_type'))
+const duckdb_value_is_null = FNValueIsNull(load_symbol(handle, 'duckdb_value_is_null'))
+const duckdb_interrupt = FNConnInterrupt(load_symbol(handle, 'duckdb_interrupt'))
+const duckdb_query_progress = FNQueryProgress(load_symbol(handle, 'duckdb_query_progress'))
 
 // duckdb_value_string retrieves a VARCHAR value from a query result.
 // Returns 'NULL' if the value is nil.
@@ -255,20 +283,27 @@ pub fn duckdb_value_date(result &Result, col u64, row u64) string {
 
 // duckdb_query_error retrieves the error message from a failed query execution.
 pub fn duckdb_query_error(result &Result) string {
-	ret := unsafe { duckdb_result_error(result).vstring() }
-	return ret
+	ret := duckdb_result_error(result)
+	if ret == unsafe { nil } {
+		return ''
+	}
+	return unsafe { ret.vstring() }.clone()
 }
 
 // duckdb_column_name retrieves the name of a column from a query result.
 pub fn duckdb_column_name(result &Result, col_idx u64) string {
-	ret := unsafe { duckdb_column_chars(result, col_idx).vstring() }
-	return ret
+	ret := duckdb_column_chars(result, col_idx)
+	if ret == unsafe { nil } {
+		return ''
+	}
+	return unsafe { ret.vstring() }.clone()
 }
 
 // duckdb_library_version retrieves the version of the linked DuckDB library.
 pub fn duckdb_library_version() string {
-	ret := unsafe { duckdb_lib_version().vstring() }
-	return ret
+	ret := duckdb_lib_version()
+	if ret == unsafe { nil } {
+		return ''
+	}
+	return unsafe { ret.vstring() }.clone()
 }
-
-

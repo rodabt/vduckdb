@@ -1,4 +1,4 @@
-# vduckdb 0.7.1
+# vduckdb 0.8.0
 
 [![CI](https://github.com/rodabt/vduckdb/workflows/Build%20and%20Test/badge.svg)](https://github.com/rodabt/vduckdb/actions)
 
@@ -16,9 +16,21 @@ A V wrapper for DuckDB - the fast SQL OLAP database engine. Write type-safe data
 
 ### Installation
 
-- Download the latest DuckDB (`libduckdb*.zip`) for your OS from `https://github.com/duckdb/duckdb/releases`
-- Extract the `.so` (Linux), `.dll` (Windows), or `.dylib` (macOS) file and rename it accordingly
-- Copy it to your project root, a `thirdparty` subdirectory, or set the `LIBDUCKDB_DIR` environment variable
+vduckdb works with DuckDB 1.4, 1.5 and 2.0.1 or newer (not 2.0.0, which can miss rows with NULLs in 1.x files).
+
+- Run `./update-libs.sh v1.5.6` (or `v2.0.1`) from the vduckdb folder, or download DuckDB yourself from `https://github.com/duckdb/duckdb/releases`:
+  - DuckDB 1.x: `libduckdb-<os>.zip`
+  - DuckDB 2.x: `duckdb-shared-libs-<os>.tar.gz`
+- Extract the `.so` (Linux), `.dll` (Windows), or `.dylib` (macOS) file and name it `libduckdb.so`, `libduckdb.dll` or `libduckdb.dylib`
+- Put it in your project's working directory or next to your executable, or set the `LIBDUCKDB_DIR` environment variable
+
+#### Database files and DuckDB 2.x
+
+New database files created by plain DuckDB 2.x can't be opened by DuckDB 1.x. To keep switching libraries safe, `open()` on DuckDB 2.x creates files that DuckDB 1.x can still read (`vduckdb.default_storage_version`), also for databases created with `ATTACH`. Existing files keep their format. To use the newest format, opt in:
+
+```v
+_ := vdb.open_with('data.duckdb', storage_version: 'latest')!
+```
 
 ## vduckdb Installation
 
@@ -367,9 +379,14 @@ fn main() {
 | Method                   | Description                                                |
 | ------------------------ | ---------------------------------------------------------- |
 | `open(filename: string)` | Open database connection (use `:memory:` for in-memory DB) |
+| `open_with(filename: string, o: OpenOptions)` | Open with options, such as `storage_version` |
 | `close()`                | Close database connection                                  |
 | `query(sql: string)`     | Execute SQL query                                          |
 | `dim() (int, int)`       | Get result dimensions (rows, columns)                      |
+| `is_null(col int, row int) bool` | Whether a value of the last result is SQL NULL (text getters show it as `'NULL'`) |
+| `interrupt()`            | Stop the running query (callable from another thread)      |
+| `progress() QueryProgress` | Progress of the running query (callable from another thread) |
+| `vduckdb.library_major() int` | Major version of the loaded libduckdb             |
 
 ### Data Access
 
@@ -423,6 +440,24 @@ v doc vduckdb
 - [x] Create convenience functions and data wrappers
 - [ ] Add website and tutorials
 - [ ] Build integration with V ORM
+
+### Native API: several connections and prepared statements
+
+Open one `NativeDatabase` and create every `NativeConnection` from it, so the connections share one catalog and buffer manager. Parameters are bound safely, never pasted into the SQL. (Contributed by Gu Weigang.)
+
+```v
+mut database := vduckdb.open_native_database('analytics.duckdb')!
+defer { database.close() }
+mut conn := database.connect()!
+defer { conn.disconnect() }
+
+mut res := conn.run('SELECT name FROM users WHERE id = ?', [vduckdb.NativeValue(i64(1))],
+	map[string]vduckdb.NativeValue{})!
+defer { res.destroy() }
+println(res.text(0, 0))
+```
+
+`NativeValue` covers NULL (`NativeNull{}`), booleans, signed and unsigned integers, doubles, strings and blobs. Named parameters (`$name`) go in the map.
 
 ## Troubleshooting
 

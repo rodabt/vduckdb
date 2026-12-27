@@ -1,5 +1,19 @@
 # Changelog
 
+## version 0.8.0
+
+Works with DuckDB 1.4.x, 1.5.x and 2.0.1+. No breaking changes: every existing function, field and output stays the same.
+
+- DuckDB 2.x support. `open()` on 2.x creates database files that DuckDB 1.x can still read, so switching the library back is always safe. New `open_with(filename, storage_version: ...)` opts in to other formats, such as `'latest'`
+- Fixed: a query whose result has a uuid/list/array column was run twice when it wasn't a single SELECT, so `INSERT ... RETURNING` a uuid inserted twice
+- Fixed: each query's result leaked; the previous result is now freed by the next `query()`. The last result stays readable after `close()`, as before
+- Fixed: error messages and column names could point to memory DuckDB frees later
+- Fixed: the C struct layouts behind `Result` and `Column`, and the `duckdb_open_ext` signature
+- New: `is_null()`, `interrupt()`, `progress()`, `library_major()`
+- New: native API with several connections per database and prepared statements (positional and named parameters), contributed by Gu Weigang (github.com/guweigang/vduckdb)
+- New column types: `geometry`, `variant`, `timestamp_tz_ns` (shown before as `unknown enum value`)
+- `update-libs.sh` takes a pinned version (default v1.5.6), understands DuckDB 2.x release files, and no longer empties `src/thirdparty` when a download fails
+
 ## version 0.7.1
 
 - libduckdb is also looked up in the executable's own directory
