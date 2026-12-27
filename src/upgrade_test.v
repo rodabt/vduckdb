@@ -1,6 +1,7 @@
 module vduckdb
 
 import os
+import x.json2
 
 fn mem_db() DuckDB {
 	mut db := DuckDB{}
@@ -191,4 +192,51 @@ fn test_duplicate_names_fall_back_without_error() {
 	defer { db.close() }
 	db.query('SELECT [1] AS a, [2] AS a')!
 	assert db.num_columns == 2
+}
+
+fn test_types_legacy_reads_as_null_now_have_text_and_keep_their_type() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query("SET TimeZone = 'UTC'")!
+	db.query("CREATE TYPE ENUM_T AS ENUM ('a', 'b')")!
+	db.query("CREATE TABLE t AS SELECT TIMESTAMPTZ '2024-01-15 12:34:56+00' AS tz, 'b'::ENUM_T AS e, {'a': 1} AS s, MAP {'k': 1} AS m, TIMESTAMP_MS '2024-01-15 12:34:56.789' AS ms, 5 AS n, NULL::TIMESTAMPTZ AS nz")!
+	db.query('SELECT * FROM t')!
+	row := db.get_first_row()
+	assert row['tz'] == '2024-01-15 12:34:56+00'
+	assert row['e'] == 'b'
+	assert row['s'] == "{'a': 1}"
+	assert row['m'] == '{k=1}'
+	assert row['ms'] == '2024-01-15 12:34:56.789'
+	assert row['n'] == '5'
+	assert row['nz'] == 'NULL'
+	assert db.is_null(6, 0)
+	assert db.columns == {
+		'tz': 'timestamp_tz'
+		'e':  'enum'
+		's':  'struct'
+		'm':  'map'
+		'ms': 'timestamp_ms'
+		'n':  'integer'
+		'nz': 'timestamp_tz'
+	}
+	assert !db.has_arrays
+}
+
+fn test_text_cast_is_not_used_for_non_select() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query("CREATE TYPE ENUM_T AS ENUM ('a', 'b')")!
+	db.query('CREATE TABLE t (e ENUM_T)')!
+	db.query("INSERT INTO t VALUES ('a') RETURNING e")!
+	db.query('SELECT count(*) AS n FROM t')!
+	assert db.get_first_row()['n'] == '1'
+}
+
+fn test_get_array_unchanged_for_text_cast_types() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query("SELECT TIMESTAMPTZ '2024-01-15 12:34:56+00' AS tz, 3 AS n")!
+	arr := db.get_array()
+	tz := arr[0]['tz'] or { json2.Any(0) }
+	assert tz == json2.Any('')
 }

@@ -91,6 +91,14 @@ fn rewrite_query_cast_arrays(q string, columns map[string]string) string {
 	return modified_q
 }
 
+// array_cast_types are column types cast to VARCHAR (and reported as varchar) since 0.7.0.
+const array_cast_types = ['array', 'list', 'uuid']
+
+// text_cast_types are column types the legacy C reader returns as NULL. They are cast to
+// VARCHAR for their text, and keep their type name in `columns`.
+const text_cast_types = ['timestamp_s', 'timestamp_ms', 'timestamp_ns', 'timestamp_tz', 'time_tz',
+	'timestamp_tz_ns', 'enum', 'struct', 'map', 'union', 'bit', 'bignum', 'geometry', 'variant']
+
 // quote_ident quotes a column name for SQL.
 fn quote_ident(name string) string {
 	return '"' + name.replace('"', '""') + '"'
@@ -98,7 +106,9 @@ fn quote_ident(name string) string {
 
 // wrap_query_cast_columns returns q with the given columns cast to VARCHAR, keeping
 // every column's name and position.
-fn wrap_query_cast_columns(q string, cols []string) string {
+fn wrap_query_cast_columns(q string, array_cols []string, text_cols []string) string {
+	mut cols := array_cols.clone()
+	cols << text_cols
 	mut inner := q.trim_space()
 	for inner.ends_with(';') {
 		inner = inner.trim_right(';').trim_space()
@@ -327,25 +337,33 @@ pub fn (mut d DuckDB) query(q string) !State {
 		d.columns = build_columns_map(d)
 		d.has_arrays = check_for_arrays(d)
 
-		// If there are arrays, re-execute query with CAST to VARCHAR. Only a single SELECT
-		// is re-run: re-running anything else would repeat its side effects (for example
-		// INSERT ... RETURNING a uuid would insert twice).
-		if d.has_arrays && d.is_single_select(q) {
-			cast_cols := d.columns.keys().filter(d.columns[it] in ['array', 'list', 'uuid'])
+		// Columns the legacy reader can't turn into text are cast to VARCHAR by DuckDB, by
+		// re-running the query wrapped. Only a single SELECT is re-run: re-running anything
+		// else would repeat its side effects (INSERT ... RETURNING a uuid would insert twice).
+		text_cols := d.columns.keys().filter(d.columns[it] in text_cast_types)
+		if (d.has_arrays || text_cols.len > 0) && d.is_single_select(q) {
+			array_cols := d.columns.keys().filter(d.columns[it] in array_cast_types)
+			original := d.columns.clone()
 			unique_names := d.columns.len == d.num_columns
-			d.free_result()
 			// Wrapping the whole query casts the columns whatever its shape (no FROM, *, CTEs).
-			// If DuckDB rejects the wrapper, fall back to the old rewrite.
+			// The first result is kept until the wrapped one succeeds.
 			mut wrapped_ok := false
 			if unique_names {
-				wrapped := wrap_query_cast_columns(q, cast_cols)
-				if duckdb_query(d.conn.conn, wrapped.str, d.result) == State.duckdbsuccess {
-					wrapped_ok = true
-				} else {
+				wrapped := wrap_query_cast_columns(q, array_cols, text_cols)
+				mut tmp := &Result{}
+				if duckdb_query(d.conn.conn, wrapped.str, tmp) == State.duckdbsuccess {
 					d.free_result()
+					unsafe {
+						*d.result = *tmp // the result moves; d.result keeps its address
+					}
+					wrapped_ok = true
+				} else if tmp.internal_data != unsafe { nil } {
+					duckdb_destroy_result(tmp)
 				}
 			}
-			if !wrapped_ok {
+			if !wrapped_ok && d.has_arrays {
+				// DuckDB rejected the wrapper: the old rewrite, as before 0.8.0
+				d.free_result()
 				modified_q := rewrite_query_cast_arrays(q, d.columns)
 				res = duckdb_query(d.conn.conn, modified_q.str, d.result)
 				if res == State.duckdberror {
@@ -353,8 +371,18 @@ pub fn (mut d DuckDB) query(q string) !State {
 					return error(msg)
 				}
 			}
-			d.num_rows = int(duckdb_row_count(d.result))
-			d.columns = build_columns_map(d)
+			if wrapped_ok || d.has_arrays {
+				d.num_rows = int(duckdb_row_count(d.result))
+				d.columns = build_columns_map(d)
+				// Columns cast only for their text keep their type names, which callers use to
+				// tell, say, temporal columns apart. List, array and uuid columns report
+				// varchar, as they always have.
+				for name in text_cols {
+					if name in d.columns {
+						d.columns[name] = original[name]
+					}
+				}
+			}
 		}
 
 		d.last_query = q

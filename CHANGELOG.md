@@ -1,5 +1,10 @@
 # Changelog
 
+## version 0.8.1
+
+- Text getters (`get_array_as_string`, `get_first_row`, `print_table`, `get_data_as_table`, ...) now return real text for column types the DuckDB C reader can't convert, which used to come back as `'NULL'`: TIMESTAMPTZ, TIMETZ, TIMESTAMP_S/MS/NS, TIMESTAMPTZ_NS, ENUM, STRUCT, MAP, UNION, BIT, BIGNUM, GEOMETRY and VARIANT. DuckDB casts them to VARCHAR for a single SELECT; other statements are unchanged. These columns keep their type names in `columns`, and `get_array()` is unchanged
+- The first result is kept until the wrapped one succeeds, so a rejected wrapper never costs a third run
+
 ## version 0.8.0
 
 Works with DuckDB 1.4.x, 1.5.x and 2.0.1+. No breaking changes: every existing function, field and output stays the same.
