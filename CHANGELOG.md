@@ -6,6 +6,7 @@ Works with DuckDB 1.4.x, 1.5.x and 2.0.1+. No breaking changes: every existing f
 
 - DuckDB 2.x support. `open()` on 2.x creates database files that DuckDB 1.x can still read, so switching the library back is always safe. New `open_with(filename, storage_version: ...)` opts in to other formats, such as `'latest'`
 - Fixed: a query whose result has a uuid/list/array column was run twice when it wasn't a single SELECT, so `INSERT ... RETURNING` a uuid inserted twice
+- Fixed: uuid/list/array columns are now cast for any single SELECT, also with `SELECT *`, CTEs or no FROM. These used to come back as `'NULL'` (CTEs failed with an error), and on DuckDB 1.x a uuid next to a BLOB or ENUM column crashed the program. Where the old rewrite worked, output is unchanged
 - Fixed: each query's result leaked; the previous result is now freed by the next `query()`. The last result stays readable after `close()`, as before
 - Fixed: error messages and column names could point to memory DuckDB frees later
 - Fixed: the C struct layouts behind `Result` and `Column`, and the `duckdb_open_ext` signature

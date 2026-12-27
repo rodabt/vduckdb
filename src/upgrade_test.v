@@ -144,3 +144,51 @@ fn test_open_with_bad_storage_version_fails() {
 		assert false, 'expected an error'
 	}
 }
+
+fn test_uuid_literal_with_blob_and_enum_does_not_crash() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query("CREATE TYPE ENUM_T AS ENUM ('a', 'b')")!
+	db.query("SELECT '550e8400-e29b-41d4-a716-446655440000'::UUID AS u, 'x'::BLOB AS bl")!
+	row := db.get_first_row()
+	assert row['u'] == '550e8400-e29b-41d4-a716-446655440000'
+	assert row['bl'] == 'x'
+	db.query("SELECT '550e8400-e29b-41d4-a716-446655440000'::UUID AS u, 'b'::ENUM_T AS e")!
+	assert db.get_first_row()['u'] == '550e8400-e29b-41d4-a716-446655440000'
+}
+
+fn test_star_and_cte_lists_are_cast() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query('CREATE TABLE l AS SELECT [1, 2] AS x, 7 AS y')!
+	db.query('SELECT * FROM l')!
+	assert db.get_first_row() == {
+		'x': '[1, 2]'
+		'y': '7'
+	}
+	db.query('WITH c AS (SELECT x FROM l) SELECT x FROM c')!
+	assert db.get_first_row()['x'] == '[1, 2]'
+	db.query('SELECT [3] AS z -- trailing comment')!
+	assert db.get_first_row()['z'] == '[3]'
+	db.query('SELECT [4] AS "odd ""name"";"   ;  ')!
+	assert db.get_first_row()['odd "name";'] == '[4]'
+}
+
+fn test_cast_keeps_order_and_types_of_other_columns() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query('SELECT range AS r, [range] AS l FROM range(20000) ORDER BY range DESC')!
+	rows := db.get_array_as_string()
+	assert rows.len == 20000
+	assert rows[0]['r'] == '19999' && rows[0]['l'] == '[19999]'
+	assert rows[19999]['r'] == '0'
+	assert db.columns['r'] == 'bigint'
+	assert db.columns['l'] == 'varchar'
+}
+
+fn test_duplicate_names_fall_back_without_error() {
+	mut db := mem_db()
+	defer { db.close() }
+	db.query('SELECT [1] AS a, [2] AS a')!
+	assert db.num_columns == 2
+}

@@ -91,6 +91,23 @@ fn rewrite_query_cast_arrays(q string, columns map[string]string) string {
 	return modified_q
 }
 
+// quote_ident quotes a column name for SQL.
+fn quote_ident(name string) string {
+	return '"' + name.replace('"', '""') + '"'
+}
+
+// wrap_query_cast_columns returns q with the given columns cast to VARCHAR, keeping
+// every column's name and position.
+fn wrap_query_cast_columns(q string, cols []string) string {
+	mut inner := q.trim_space()
+	for inner.ends_with(';') {
+		inner = inner.trim_right(';').trim_space()
+	}
+	casts := cols.map('CAST(${quote_ident(it)} AS VARCHAR) AS ${quote_ident(it)}').join(', ')
+	// The newlines keep a trailing -- comment in q from swallowing the closing parenthesis
+	return 'SELECT * REPLACE (${casts}) FROM (\n${inner}\n) AS vduckdb_cast'
+}
+
 // get_array builds an array of json2.Any maps containing the resulting data from the query.
 // Each row is represented as a map with column names as keys and json2.Any values.
 @[direct_array_access]
@@ -314,13 +331,27 @@ pub fn (mut d DuckDB) query(q string) !State {
 		// is re-run: re-running anything else would repeat its side effects (for example
 		// INSERT ... RETURNING a uuid would insert twice).
 		if d.has_arrays && d.is_single_select(q) {
+			cast_cols := d.columns.keys().filter(d.columns[it] in ['array', 'list', 'uuid'])
+			unique_names := d.columns.len == d.num_columns
 			d.free_result()
-
-			modified_q := rewrite_query_cast_arrays(q, d.columns)
-			res = duckdb_query(d.conn.conn, modified_q.str, d.result)
-			if res == State.duckdberror {
-				msg := duckdb_query_error(d.result)
-				return error(msg)
+			// Wrapping the whole query casts the columns whatever its shape (no FROM, *, CTEs).
+			// If DuckDB rejects the wrapper, fall back to the old rewrite.
+			mut wrapped_ok := false
+			if unique_names {
+				wrapped := wrap_query_cast_columns(q, cast_cols)
+				if duckdb_query(d.conn.conn, wrapped.str, d.result) == State.duckdbsuccess {
+					wrapped_ok = true
+				} else {
+					d.free_result()
+				}
+			}
+			if !wrapped_ok {
+				modified_q := rewrite_query_cast_arrays(q, d.columns)
+				res = duckdb_query(d.conn.conn, modified_q.str, d.result)
+				if res == State.duckdberror {
+					msg := duckdb_query_error(d.result)
+					return error(msg)
+				}
 			}
 			d.num_rows = int(duckdb_row_count(d.result))
 			d.columns = build_columns_map(d)
